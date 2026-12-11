@@ -14,30 +14,89 @@ End-to-end analysis of 99,441 Brazilian e-commerce orders (2016-2018), covering 
 4. Can review text be classified automatically?
 5. Can a late delivery be predicted at purchase time?
 
-## What was done
+## Architecture
 
-**Data preparation**
-- Merged 9 raw tables into one order-level table of 99,441 orders.
-- Handled missing product, location and review values.
-- Flagged 1,382 orders with out-of-order timestamps.
-- Computed seller-to-customer distance from zip code coordinates.
+```mermaid
+flowchart TD
+    raw[("data/raw<br/>9 Olist CSV files")]
+    clean["cleaning.py<br/>clean, merge, distance"]
+    table[("data/processed<br/>orders.csv.gz, one row per order")]
 
-**Delivery and review analysis**
-- Compared late rates by month, distance and customer state.
-- Measured how review scores change with the length of the delay.
+    eda["02 Delivery and review analysis"]
+    customers["customers.py<br/>03 RFM and cohort"]
+    nlp["text.py<br/>04 TF-IDF sentiment"]
+    features["features.py<br/>leakage-safe features"]
+    models["modeling.py<br/>05 delay prediction"]
 
-**Customer analytics**
-- Built rule-based RFM segments.
-- Measured monthly cohort retention.
+    figures[("reports/figures")]
 
-**Review classification**
-- Cleaned Portuguese text (stopwords, stemming, negations kept).
-- Trained TF-IDF models: Naive Bayes, Linear SVM, Logistic Regression.
+    raw --> clean --> table
+    table --> eda
+    table --> customers
+    table --> nlp
+    table --> features --> models
+    eda --> figures
+    customers --> figures
+    nlp --> figures
+    models --> figures
+```
 
-**Delay prediction**
-- Engineered seller, route and state history from past deliveries only, to avoid data leakage.
-- Compared Logistic Regression, Decision Tree, Random Forest and XGBoost.
-- Evaluated with a random split, a time split and a monthly walk-forward backtest.
+Logic lives in `src/olist/`. Notebooks only call it and present results.
+
+## Data processing
+
+### Cleaning
+
+| Problem | Handling |
+|---|---|
+| Events recorded out of order | 1,382 orders flagged, not dropped |
+| Delivery date before purchase date | Date set to missing |
+| Missing product category | English translation, then original name, then `unknown` |
+| Missing product weight or size | Median value |
+| Coordinates outside Brazil | Removed, then median taken per zip code |
+| Several items or payments per order | Aggregated to one row, first seller and category kept |
+| Several reviews per order | Latest answer kept |
+
+A delivery is **late** when the delivery date is after the promised date. Time of day is ignored.
+
+### Customer segmentation
+
+- Recency and Monetary are scored 1-5 by quintile.
+- Frequency is scored by actual count (1 order = 1, 2 = 3, 3+ = 5), because 97% of customers buy once.
+- Segments are assigned by ordered rules on those values.
+- Cohorts group customers by first purchase month. Months not yet observable stay empty.
+
+### Review text
+
+1. Lowercase and remove non-letters.
+2. Unify negation spellings (`nao`, `não`).
+3. Remove Portuguese stopwords but keep negations.
+4. Stem with RSLP.
+5. TF-IDF with unigrams and bigrams, up to 20,000 features.
+
+Reviews with 4-5 stars are positive, 1-3 stars negative. Models are compared with 5-fold cross-validation, then tested on a 20% hold-out.
+
+### Delay features
+
+Only information available at purchase time is used.
+
+| Group | Features |
+|---|---|
+| Order | items, sellers, price, freight, weight, volume, category |
+| Geography | distance, states, same-state flag, distance per promised day |
+| Time | promised days, hour, weekday, month |
+| History | past orders, late rate and delivery days by seller, route and state |
+| Current load | 14-day late rate and delivery days, 7-day order volume |
+
+History counts a past order only if it was **delivered before** the new purchase. Tests in `tests/` check that changing a future outcome does not change any history value.
+
+### Modelling
+
+- Numeric features: median imputation and scaling.
+- Categorical features: one-hot encoding, rare values grouped.
+- Imbalance (6.8% late): class weights for Logistic Regression and tree models, tuned decision threshold for all models.
+- Random and time splits: 70% train, 15% validation, 15% test. The threshold maximises F1 on validation.
+- Walk-forward: retrain each month on completed deliveries, then predict that month.
 
 ## Key findings
 
